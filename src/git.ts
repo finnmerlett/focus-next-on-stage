@@ -35,12 +35,15 @@ export interface InternalGroup {
 	readonly resourceStates: readonly InternalResource[];
 }
 
-export interface InternalRepository {
-	readonly root: string;
+export interface InternalGroups {
 	readonly mergeGroup: InternalGroup;
 	readonly indexGroup: InternalGroup;
 	readonly workingTreeGroup: InternalGroup;
 	readonly untrackedGroup: InternalGroup;
+}
+
+export interface InternalRepository {
+	readonly root: string;
 	/** Fires with the operation kind, for example "Add", before the operation runs. */
 	readonly onRunOperation: vscode.Event<string>;
 	/** Fires after the operation and the status refresh that follows it. */
@@ -63,13 +66,39 @@ function isInternalModel(value: unknown): value is InternalModel {
 	return !!model && Array.isArray(model.repositories) && typeof model.onDidOpenRepository === 'function';
 }
 
+function hasGroups(value: unknown): value is InternalGroups {
+	const groups = value as InternalGroups | undefined;
+	return !!groups && [groups.mergeGroup, groups.indexGroup, groups.workingTreeGroup, groups.untrackedGroup]
+		.every(group => Array.isArray(group?.resourceStates));
+}
+
+/**
+ * The object that holds the resource groups of a repository. Up to VS Code 1.148 that is the
+ * repository itself. VS Code 1.149 moved the groups to `repository.sourceControl`.
+ */
+function groupHolder(repository: unknown): InternalGroups | undefined {
+	const holders = [repository, (repository as { sourceControl?: unknown } | undefined)?.sourceControl];
+	return holders.find(hasGroups);
+}
+
+const NO_GROUP: InternalGroup = { resourceStates: [] };
+const NO_GROUPS: InternalGroups = { mergeGroup: NO_GROUP, indexGroup: NO_GROUP, workingTreeGroup: NO_GROUP, untrackedGroup: NO_GROUP };
+
+/** The resource groups of a repository that isInternalRepository accepted. */
+export const groupsOf = (repository: InternalRepository): InternalGroups => groupHolder(repository) ?? NO_GROUPS;
+
+/** The four resource groups of a repository, in the order the view lists them. */
+export const allGroupsOf = (repository: InternalRepository): InternalGroup[] => {
+	const groups = groupsOf(repository);
+	return [groups.mergeGroup, groups.indexGroup, groups.workingTreeGroup, groups.untrackedGroup];
+};
+
 export function isInternalRepository(value: unknown): value is InternalRepository {
 	const repository = value as InternalRepository | undefined;
 	return !!repository && typeof repository.root === 'string'
 		&& typeof repository.onRunOperation === 'function'
 		&& typeof repository.onDidRunOperation === 'function'
-		&& [repository.mergeGroup, repository.indexGroup, repository.workingTreeGroup, repository.untrackedGroup]
-			.every(group => Array.isArray(group?.resourceStates));
+		&& groupHolder(repository) !== undefined;
 }
 
 interface GitExtensionExports {

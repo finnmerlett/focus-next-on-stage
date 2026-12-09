@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { groupOf, Side, sideKeys, sideOrder, sideOrderBetween, Snapshot, stagedBetween, takeSnapshot, unstagedBetween } from './changes';
-import { getGit, Git, InternalGroup, InternalRepository, InternalResource, isInternalRepository, Repository } from './git';
+import { allGroupsOf, getGit, Git, groupsOf, InternalGroup, InternalRepository, InternalResource, isInternalRepository, Repository } from './git';
 import type { GroupId } from './groups';
 import { neighbour, SortKey, ViewMode } from './order';
 import { isInside, pathKey } from './paths';
@@ -46,11 +46,12 @@ const VIEW_MODES: readonly string[] = ['tree', 'list'];
 const SORT_KEYS: readonly string[] = ['path', 'name', 'status'];
 
 function groupOfInternal(repository: InternalRepository, group: GroupId): InternalGroup {
+	const groups = groupsOf(repository);
 	switch (group) {
-		case 'merge': return repository.mergeGroup;
-		case 'index': return repository.indexGroup;
-		case 'workingTree': return repository.workingTreeGroup;
-		case 'untracked': return repository.untrackedGroup;
+		case 'merge': return groups.mergeGroup;
+		case 'index': return groups.indexGroup;
+		case 'workingTree': return groups.workingTreeGroup;
+		case 'untracked': return groups.untrackedGroup;
 	}
 }
 
@@ -463,7 +464,7 @@ class Controller implements vscode.Disposable {
 	private rowsOpenStraightAway(): boolean {
 		const repositories = this.git?.model?.repositories.filter(isInternalRepository);
 		return !!repositories && repositories.every(repository =>
-			[repository.mergeGroup, repository.indexGroup, repository.workingTreeGroup, repository.untrackedGroup]
+			allGroupsOf(repository)
 				.every(group => group.resourceStates.every(resource => opensStraightAway(resource.command))));
 	}
 
@@ -499,9 +500,10 @@ class Controller implements vscode.Disposable {
 		if (!internal) {
 			return [];
 		}
+		const internalGroups = groupsOf(internal);
 		const groups = move === 'unstage'
-			? [internal.indexGroup]
-			: [internal.workingTreeGroup, internal.untrackedGroup, internal.mergeGroup];
+			? [internalGroups.indexGroup]
+			: [internalGroups.workingTreeGroup, internalGroups.untrackedGroup, internalGroups.mergeGroup];
 		const key = pathKey(file);
 		for (const group of groups) {
 			const resource = group.resourceStates.find(r => pathKey(r.resourceUri.fsPath) === key);
@@ -522,7 +524,7 @@ class Controller implements vscode.Disposable {
 		const title = vscode.window.tabGroups.activeTabGroup.activeTab?.label;
 		const repositories = this.git?.model?.repositories.filter(isInternalRepository) ?? [];
 		const files = new Set(repositories.flatMap(repository =>
-			[repository.mergeGroup, repository.indexGroup, repository.workingTreeGroup, repository.untrackedGroup]
+			allGroupsOf(repository)
 				.flatMap(group => group.resourceStates)
 				.filter(resource => title !== undefined && clickTitle(resource) === title)
 				.map(resource => resource.resourceUri.fsPath)));
