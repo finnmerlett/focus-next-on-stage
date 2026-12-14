@@ -1,12 +1,13 @@
 import * as vscode from 'vscode';
 import { groupOf, Side, sideKeys, sideOrder, sideOrderBetween, Snapshot, stagedBetween, takeSnapshot, unstagedBetween } from './changes';
-import { allGroupsOf, getGit, Git, groupsOf, InternalGroup, InternalRepository, InternalResource, isInternalRepository, Repository } from './git';
-import type { GroupId } from './groups';
-import { neighbour, SortKey, ViewMode } from './order';
+import { allGroupsOf, getGit, Git, groupsOf, internalGroup, InternalRepository, InternalResource, isInternalRepository, Repository } from './git';
+import { GROUP_ORDER, GroupId } from './groups';
+import { displayOrder, neighbour, SortKey, ViewMode } from './order';
 import { isInside, pathKey } from './paths';
-import { clickTitle, FileTarget, focusCommitInput, focusFile } from './scmFocus';
-import { activeTabChangedFrom, activeTabFile, activeTabIsMultiDiff, activeTabKey, roundTrip, waitForActiveTabChange } from './tabs';
+import { clickTab, clickTitle, FileTarget, focusCommitInput, focusFile } from './scmFocus';
+import { activeTabChangedFrom, activeTabFile, activeTabIsMultiDiff, activeTabKey, roundTrip, tabUris, waitForActiveTabChange } from './tabs';
 import { DEFAULT_SETTINGS, Move, pickTarget, Settings, Target, whenSideEmpty } from './targets';
+import { toggleFileAndChanges } from './toggle';
 
 // Operations of the git extension that move whole files in or out of the index. "Remove" is
 // git rm, which the inline + runs when a deletion conflict is resolved by deleting the file.
@@ -41,18 +42,20 @@ const MAX_WAITING_PRESSES = 4;
 // The toolbar toggle keeps them in workspace storage, which extensions can't read, and a
 // keybinding can pass them by checking the scmViewMode and scmViewSortKey context keys.
 const VIEW_MODE_KEY = 'focusNextOnStage.viewMode';
+// The context key that tells keybindings which version of a file the active editor shows.
+const ACTIVE_EDITOR_GROUP_KEY = 'focusNextOnStage.activeEditorGroup';
 const SORT_KEY_KEY = 'focusNextOnStage.viewSortKey';
 const VIEW_MODES: readonly string[] = ['tree', 'list'];
 const SORT_KEYS: readonly string[] = ['path', 'name', 'status'];
 
-function groupOfInternal(repository: InternalRepository, group: GroupId): InternalGroup {
-	const groups = groupsOf(repository);
-	switch (group) {
-		case 'merge': return groups.mergeGroup;
-		case 'index': return groups.indexGroup;
-		case 'workingTree': return groups.workingTreeGroup;
-		case 'untracked': return groups.untrackedGroup;
-	}
+/** Which way Open Next Changed File and Open Previous Changed File move through the list. */
+type Direction = 'next' | 'previous';
+
+/** A row of the Source Control view: a file in one group. */
+interface Row {
+	readonly group: GroupId;
+	readonly fsPath: string;
+	readonly resource: InternalResource;
 }
 
 function readSettings(): Settings {
@@ -122,6 +125,12 @@ class Controller implements vscode.Disposable {
 	private lastPress: { readonly moved: Promise<void>; readonly done: Promise<void> } = { moved: Promise.resolve(), done: Promise.resolve() };
 	/** Key presses waiting for the one before them. */
 	private waitingPresses = 0;
+	/** The value last given to the focusNextOnStage.activeEditorGroup context key. */
+	private activeEditorGroup: GroupId | '' | undefined;
+	/** Settles once the last Open Next or Open Previous Changed File command has opened its file. */
+	private lastOpen: Promise<void> = Promise.resolve();
+	/** Open Next and Open Previous Changed File commands waiting for the one before them. */
+	private waitingOpens = 0;
 	/** Settles once the git extension is connected, so a command run at startup can wait for it. */
 	readonly ready: Promise<void>;
 
@@ -159,6 +168,11 @@ class Controller implements vscode.Disposable {
 			return;
 		}
 		model.repositories.forEach(repository => this.watch(repository));
+		this.disposables.push(
+			vscode.window.tabGroups.onDidChangeTabs(() => this.updateActiveEditorGroup()),
+			vscode.window.tabGroups.onDidChangeTabGroups(() => this.updateActiveEditorGroup()),
+		);
+		this.updateActiveEditorGroup();
 		this.disposables.push(model.onDidOpenRepository(repository => this.watch(repository)));
 		if (typeof model.onDidCloseRepository === 'function') {
 			this.disposables.push(model.onDidCloseRepository(repository => this.unwatch(repository)));
@@ -177,6 +191,9 @@ class Controller implements vscode.Disposable {
 			return;
 		}
 		this.watched.set(internal, [
+			// Every operation, including the status refresh after a file changes, can move the file in
+			// the active editor to another group.
+			internal.onDidRunOperation(() => this.updateActiveEditorGroup()),
 			internal.onRunOperation(kind => {
 				if (!STAGE_KINDS.has(kind) && !UNSTAGE_KINDS.has(kind)) {
 					return;
@@ -290,7 +307,7 @@ class Controller implements vscode.Disposable {
 		const order = target === 'next' ? sideOrderBetween(before, after, side, mode, sortKey) : sideOrder(after, side, mode, sortKey);
 		const resourceFor = (key: string) => {
 			const group = groupOf(after, key, side);
-			const resource = group && groupOfInternal(internal, group).resourceStates.find(r => pathKey(r.resourceUri.fsPath) === key);
+			const resource = group && internalGroup(internal, group).resourceStates.find(r => pathKey(r.resourceUri.fsPath) === key);
 			return group && resource ? { group, resource } : undefined;
 		};
 		// scm.autoReveal picks the unstaged row of a file that has changes in both groups, so a staged
@@ -489,7 +506,9 @@ class Controller implements vscode.Disposable {
 	 * instead, which can still be the file opened before the highlighted row.
 	 */
 	private resourceForActiveEditor(move: Move): InternalResource[] | undefined {
-		const file = activeTabFile() ?? this.fileForActiveTabTitle();
+		// A file with no row, such as one without changes, is still looked up, so nothing is staged.
+		const row = this.activeRow(this.allRows());
+		const file = row === null ? undefined : row?.fsPath ?? activeTabFile();
 		const model = this.git?.model;
 		if (!file || !model) {
 			return [];
@@ -515,29 +534,133 @@ class Controller implements vscode.Disposable {
 	}
 
 	/**
-	 * The file of a row whose click opened the active tab, found by the tab title. Image diffs and
-	 * custom editor diffs, such as the rendered Markdown diff, have no tab input in the API, so
-	 * their file can't be read from the tab. When several rows give that title, such as two README.md
-	 * files, the file focus last moved to is picked if it's one of them.
+	 * Opens the changed file listed after or before the one in the active editor, the way a click on
+	 * its row does. The list runs through Merge Changes, Staged Changes, Changes and Untracked
+	 * Changes, so it crosses between staged and unstaged files. Each command waits for the one
+	 * before it, because it starts from the editor that command opened.
 	 */
-	private fileForActiveTabTitle(): string | undefined {
-		const title = vscode.window.tabGroups.activeTabGroup.activeTab?.label;
+	openChangedFile(direction: Direction): Promise<void> {
+		if (this.waitingOpens >= MAX_WAITING_PRESSES) {
+			this.log.debug(`Ignored Open ${direction} Changed File, because ${this.waitingOpens} are waiting already`);
+			return Promise.resolve();
+		}
+		this.waitingOpens++;
+		const open = this.lastOpen.then(() => {
+			this.waitingOpens--;
+			return this.openChangedFileNow(direction);
+		});
+		this.lastOpen = open.catch(() => undefined);
+		return open;
+	}
+
+	private async openChangedFileNow(direction: Direction): Promise<void> {
+		await this.whenReady();
+		const lists = (this.git?.api.repositories ?? []).map(repository => this.rowsInViewOrder(repository));
+		const active = this.activeRow(lists.flat());
+		if (active === null) {
+			return;
+		}
+		// Without an active row, next starts at the top of the list and previous at the bottom.
+		const rows = (active && lists.find(list => list.includes(active))) ?? lists[0] ?? [];
+		const target = active
+			? rows[rows.indexOf(active) + (direction === 'next' ? 1 : -1)]
+			: (direction === 'next' ? rows[0] : rows[rows.length - 1]);
+		if (!target) {
+			this.log.debug(`No ${direction} changed file to open`);
+			return;
+		}
+		this.log.debug(`Opening the ${direction} changed file, ${target.fsPath} in ${target.group}`);
+		return this.startFocus(async token => {
+			this.lastFocusedFile = target.fsPath;
+			await focusFile({ ...target, rowJustChanged: false }, token, this.log);
+		});
+	}
+
+	/** The rows of every repository, in no particular order. */
+	private allRows(): Row[] {
 		const repositories = this.git?.model?.repositories.filter(isInternalRepository) ?? [];
-		const files = new Set(repositories.flatMap(repository =>
-			allGroupsOf(repository)
-				.flatMap(group => group.resourceStates)
-				.filter(resource => title !== undefined && clickTitle(resource) === title)
-				.map(resource => resource.resourceUri.fsPath)));
-		if (files.size === 1) {
-			return [...files][0];
+		return repositories.flatMap(internal => GROUP_ORDER.flatMap(group =>
+			internalGroup(internal, group).resourceStates.map(resource => ({ group, fsPath: resource.resourceUri.fsPath, resource }))));
+	}
+
+	/** The rows of a repository in the order the Source Control view lists them. */
+	private rowsInViewOrder(repository: Repository): Row[] {
+		const internal = this.internalRepository(repository);
+		if (!internal) {
+			return [];
 		}
-		if (this.lastFocusedFile !== undefined && files.has(this.lastFocusedFile)) {
-			return this.lastFocusedFile;
+		const snapshot = takeSnapshot(repository);
+		const { mode, sortKey } = this.viewMode();
+		return GROUP_ORDER.flatMap(group => {
+			const resources = internalGroup(internal, group).resourceStates;
+			return displayOrder(snapshot.entries[group], mode, sortKey).flatMap(entry => {
+				const resource = resources.find(r => pathKey(r.resourceUri.fsPath) === entry.key);
+				return resource ? [{ group, fsPath: resource.resourceUri.fsPath, resource }] : [];
+			});
+		});
+	}
+
+	/**
+	 * The row whose click opened the active editor. Image diffs and custom editor diffs have no tab
+	 * input in the API, so their tab title is matched instead. A file opened some other way, for
+	 * example from the Explorer, counts as its unstaged row, or its staged row if it has no
+	 * unstaged changes. Null when several rows match and none of them is the file focused last.
+	 */
+	private activeRow(rows: readonly Row[]): Row | null | undefined {
+		const opened = this.rowOpening(vscode.window.tabGroups.activeTabGroup.activeTab, rows);
+		if (opened === null) {
+			this.log.debug('Can\'t tell which file the active tab shows, because several rows open tabs with that title');
 		}
-		if (files.size > 1) {
-			this.log.debug(`Can't tell which file the active tab shows: ${files.size} rows open as "${title}"`);
+		if (opened !== undefined) {
+			return opened;
 		}
-		return undefined;
+		const file = activeTabFile();
+		const key = file && pathKey(file);
+		const forFile = rows.filter(row => pathKey(row.fsPath) === key);
+		return forFile.find(row => row.group !== 'index') ?? forFile[0];
+	}
+
+	/**
+	 * The row whose click opens `tab`. Image diffs and custom editor diffs have no tab input in the
+	 * API, so their tab title is matched instead. Null when several rows match and none of them is
+	 * the file focused last.
+	 */
+	private rowOpening(tab: vscode.Tab | undefined, rows: readonly Row[]): Row | null | undefined {
+		if (!tab) {
+			return undefined;
+		}
+		const uris = tabUris(tab);
+		const matches = uris !== undefined
+			? rows.filter(row => clickTab(row.resource) === uris)
+			: rows.filter(row => clickTitle(row.resource) === tab.label);
+		return matches.length === 1 ? matches[0]
+			: matches.length > 1 ? matches.find(row => row.fsPath === this.lastFocusedFile) ?? null
+			: undefined;
+	}
+
+	/**
+	 * Sets the focusNextOnStage.activeEditorGroup context key to the group whose version of a file
+	 * the active editor shows: index, workingTree, merge or untracked, or empty for any other editor.
+	 * A file opened some other way, for example from the Explorer, shows the working tree version, so
+	 * it counts as its unstaged row if it has one.
+	 */
+	private updateActiveEditorGroup(): void {
+		const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+		const rows = this.allRows();
+		let group: GroupId | '' = this.rowOpening(tab, rows)?.group ?? '';
+		if (!group && tab?.input instanceof vscode.TabInputText && tab.input.uri.scheme === 'file') {
+			const key = pathKey(tab.input.uri.fsPath);
+			group = rows.find(row => pathKey(row.fsPath) === key && row.group !== 'index')?.group ?? '';
+		}
+		if (group !== this.activeEditorGroup) {
+			this.activeEditorGroup = group;
+			void vscode.commands.executeCommand('setContext', ACTIVE_EDITOR_GROUP_KEY, group);
+		}
+	}
+
+	async toggleFileAndChanges(): Promise<void> {
+		await this.whenReady();
+		await toggleFileAndChanges(this.git?.model, this.log);
 	}
 
 	dispose(): void {
@@ -557,6 +680,9 @@ export function activate(context: vscode.ExtensionContext): void {
 		controller,
 		vscode.commands.registerCommand('focusNextOnStage.stage', (...args: unknown[]) => controller.runAndFocus('stage', args)),
 		vscode.commands.registerCommand('focusNextOnStage.unstage', (...args: unknown[]) => controller.runAndFocus('unstage', args)),
+		vscode.commands.registerCommand('focusNextOnStage.openNextChangedFile', () => controller.openChangedFile('next')),
+		vscode.commands.registerCommand('focusNextOnStage.openPreviousChangedFile', () => controller.openChangedFile('previous')),
+		vscode.commands.registerCommand('focusNextOnStage.toggleFileAndChanges', () => controller.toggleFileAndChanges()),
 	);
 }
 

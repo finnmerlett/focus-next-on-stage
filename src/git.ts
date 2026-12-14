@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { GroupId } from './groups';
 
 // The parts of the built-in git extension's public API (extensions/git/src/api/git.d.ts) used here.
 export interface Change {
@@ -92,6 +93,17 @@ export const allGroupsOf = (repository: InternalRepository): InternalGroup[] => 
 	const groups = groupsOf(repository);
 	return [groups.mergeGroup, groups.indexGroup, groups.workingTreeGroup, groups.untrackedGroup];
 };
+
+/** One resource group of a repository that isInternalRepository accepted. */
+export function internalGroup(repository: InternalRepository, group: GroupId): InternalGroup {
+	const groups = groupsOf(repository);
+	switch (group) {
+		case 'merge': return groups.mergeGroup;
+		case 'index': return groups.indexGroup;
+		case 'workingTree': return groups.workingTreeGroup;
+		case 'untracked': return groups.untrackedGroup;
+	}
+}
 
 export function isInternalRepository(value: unknown): value is InternalRepository {
 	const repository = value as InternalRepository | undefined;

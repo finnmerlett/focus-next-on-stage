@@ -2,7 +2,7 @@
   "name": "focus-next-on-stage",
   "displayName": "Focus Next on Stage",
   "description": "Keeps a file focused and open in the Source Control view after you stage or unstage one.",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "publisher": "finnbuilds",
   "icon": "images/icon.png",
   "license": "MIT",
@@ -61,6 +61,21 @@
       {
         "command": "focusNextOnStage.unstage",
         "title": "Unstage and Focus Next",
+        "category": "Focus Next on Stage"
+      },
+      {
+        "command": "focusNextOnStage.openNextChangedFile",
+        "title": "Open Next Changed File",
+        "category": "Focus Next on Stage"
+      },
+      {
+        "command": "focusNextOnStage.openPreviousChangedFile",
+        "title": "Open Previous Changed File",
+        "category": "Focus Next on Stage"
+      },
+      {
+        "command": "focusNextOnStage.toggleFileAndChanges",
+        "title": "Toggle Between File and Changes",
         "category": "Focus Next on Stage"
       }
     ],

@@ -31,7 +31,7 @@ const OPEN_TIMEOUT = 800;
 // groups, and the commit box command waits behind the refresh that follows.
 const SETTLE_DELAY = 150;
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** The command a click on the row runs, with the options of a single click. */
 interface Click {
@@ -52,7 +52,9 @@ const OPENS_BEFORE_RETURNING = new Set(['vscode.diff', 'vscode.open']);
 // git's commands for a conflict when git.mergeEditor is on. They take the file's URI.
 const MERGE_EDITOR_COMMANDS = new Set(['git.openMergeEditor', 'git.openWorktreeMergeEditor']);
 
-/** The command a click on the row runs. */
+/** The editor a click on the row opens, as tabUris gives it, when it is a text file, a diff or the merge editor. */
+export const clickTab = (resource: InternalResource): string | undefined => clickCommand(resource)?.tab;
+
 /**
  * The tab title a click on the row gives its editor, such as "e.md (Working Tree)". Git passes it
  * to vscode.diff and vscode.open as the third argument.
@@ -63,6 +65,7 @@ export function clickTitle(resource: InternalResource): string | undefined {
 	return typeof title === 'string' ? title : undefined;
 }
 
+/** The command a click on the row runs. */
 function clickCommand(resource: InternalResource): Click | undefined {
 	const command = resource.command;
 	if (!command) {

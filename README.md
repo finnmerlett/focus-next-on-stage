@@ -34,13 +34,7 @@ To stage and unstage the highlighted row from the keyboard, add these to `keybin
   "when": "focusedView == 'workbench.scm' && listFocus && !inputFocus && treeElementHasParent && !treeElementHasChild && scmViewMode == 'list'" }
 ```
 
-The `when` clause makes the keys work only on file rows in Source Control:
-
-- `focusedView == 'workbench.scm' && listFocus && !inputFocus` means the Source Control list has keyboard focus and you aren't typing in the commit message box.
-- `treeElementHasParent && !treeElementHasChild` means the highlighted row is a file, not a folder or a group heading such as Changes. The keys open the row before staging it, and opening a folder row would collapse it.
-- `scmViewMode == 'tree'` or `'list'` picks the entry that matches the view.
-
-The `args` tell the extension whether the view is a tree or a list, which extensions can't read. If you use list view sorted by name or status, see [Sort orders](#sort-orders).
+The `when` clause makes the keys work only on file rows while the Source Control list has focus, and not while you type a commit message. `scmViewMode` picks the entry for tree or list view, and the `args` pass that on to the extension. If you sort list view by name or status, see [Sort orders](#sort-orders).
 
 ### Keyboard staging from the editor
 
@@ -55,9 +49,30 @@ To stage or unstage the file you're editing without going to Source Control, add
   "when": "editorFocus && gitOpenRepositoryCount != 0" }
 ```
 
-Pick any keys that are free in your setup. In the `when` clause, `editorFocus` means an editor has keyboard focus, and `gitOpenRepositoryCount != 0` means a git repository is open. These bindings don't pass the view layout, so the extension uses the one from your last Source Control key press, or your `scm.defaultViewMode` setting (see [Sort orders](#sort-orders)).
+Pick any keys that are free in your setup. `runCommands` is built into VS Code, and the second command gives the next file keyboard focus. To land on its row in Source Control instead, use `workbench.view.scm`.
 
-`runCommands` is built into VS Code and runs the commands in order. The next file opens without keyboard focus, so the second command decides where focus goes. `workbench.action.focusActiveEditorGroup` puts it in the editor, so you can carry on typing or press the key again. To move focus to the next file's row in Source Control instead, use `workbench.view.scm`, and the Source Control keys above then work straight away.
+### Moving between changed files
+
+`Open Next Changed File` and `Open Previous Changed File` open the file listed after or before the one in the active editor, running on from Staged Changes into Changes and back. They have no default keys. For example, in Source Control:
+
+```jsonc
+{ "key": "alt+down", "command": "focusNextOnStage.openNextChangedFile", "when": "focusedView == 'workbench.scm' && !inputFocus" },
+{ "key": "alt+up", "command": "focusNextOnStage.openPreviousChangedFile", "when": "focusedView == 'workbench.scm' && !inputFocus" }
+```
+
+To use them from the editor, wrap them in `runCommands` as in the editor staging bindings above.
+
+### Switching between a file and its changes
+
+`Toggle Between File and Changes` switches the active editor between the file and its diff, in the same tab. The view and the cursor stay where they are, so the changes look as if they were switched on and off.
+
+### Context key for keybindings
+
+`focusNextOnStage.activeEditorGroup` says which version of a file the active editor shows: `index` (Staged Changes), `workingTree` (Changes), `merge`, `untracked`, or empty. For example, to make a key open the next file when a staged file is showing:
+
+```jsonc
+{ "key": "ctrl+alt+s", "command": "focusNextOnStage.openNextChangedFile", "when": "focusNextOnStage.activeEditorGroup == 'index'" }
+```
 
 ### Settings
 
@@ -77,7 +92,7 @@ To notice stages and unstages from the buttons, the extension listens to the git
 
 ### Sort orders
 
-The order of the list depends on tree or list view and, in list view, on the sort order. VS Code keeps those in workspace storage, so the extension takes them from the keybinding `args` and remembers the last values for the buttons. Before the first key press in a workspace, it falls back to the `scm.defaultViewMode` and `scm.defaultViewSortKey` settings.
+The order of the list depends on tree or list view and, in list view, on the sort order. VS Code keeps those in workspace storage, so the extension takes them from the keybinding `args` and remembers the last values for the buttons and the editor bindings. Before the first key press in a workspace, it falls back to the `scm.defaultViewMode` and `scm.defaultViewSortKey` settings.
 
 For list view sorted by name or status, add entries after the ones above with `"args": { "viewMode": "list", "viewSortKey": "name" }` (or `"status"`) and `&& scmViewSortKey == 'name'` in `when`. If you switch between sort orders, add a `"path"` entry too.
 
@@ -94,6 +109,7 @@ For list view sorted by name or status, add entries after the ones above with `"
 - In list view sorted by status with a display language other than English, the next file can be the wrong one.
 - The keys can't stage conflicts that don't open an editor (Added By Us, Added By Them, Both Deleted). On those rows, and on slow merge conflict rows with `git.mergeEditor` on, a key press can stage the file in the active editor instead.
 - Image diffs and custom editor diffs, such as the rendered Markdown diff, don't tell extensions which file they show, so the extension goes by the tab title. If two changed files have the same name and you open one of these diffs by clicking its row, the keys can't tell which file it is until focus has moved to it.
+- `Toggle Between File and Changes` can shift the view by a line or so when the view rests part-way through a line, or when VS Code shows a side-by-side diff inline because the editor is narrow.
 
 </details>
 

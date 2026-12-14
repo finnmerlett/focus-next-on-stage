@@ -1,5 +1,8 @@
 // End-to-end tests: one isolated VS Code window with the extension loaded, driven like a user.
 // Run with `npm run test:e2e`. Set FLN_ONLY=<substring> to run matching scenarios only, with | between alternatives.
+import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createDriver, repoTools } from './driver.mjs';
 import { launch, sleep, waitFor, PROJECT } from './harness.mjs';
 
@@ -18,6 +21,8 @@ for (const f of [...MANY_STAGED, ...MANY_UNSTAGED]) FILES[f] = `${f}\n`;
 // Two files with the same name, for the rendered Markdown diff scenarios only.
 FILES['docs/n.md'] = 'n\n';
 FILES['lib/n.md'] = 'lib n\n';
+// A file long enough to scroll, for the Toggle Between File and Changes scenarios only.
+FILES['long.txt'] = Array.from({ length: 200 }, (_, i) => `line ${i + 1}\n`).join('');
 
 // The keybindings from the README, plus its entries for list view sorted by name or status.
 const SCM = "focusedView == 'workbench.scm' && listFocus && !inputFocus && treeElementHasParent && !treeElementHasChild";
@@ -44,6 +49,10 @@ const vs = await launch({
 		// A binding that passes only a sort order, as 0.3.0's README suggested.
 		{ key: 'n', command: 'focusNextOnStage.stage', args: { viewSortKey: 'name' }, when: `${SCM} && scmViewMode == 'list'` },
 		editorKey('ctrl+alt+s', 'focusNextOnStage.stage'), editorKey('ctrl+alt+shift+s', 'focusNextOnStage.unstage'),
+		// One binding per value of the activeEditorGroup context key, each recording its value.
+		...['index', 'workingTree', 'merge', 'untracked'].map(group =>
+			({ key: 'ctrl+alt+g', command: 'fln-test.record', args: group, when: `focusNextOnStage.activeEditorGroup == '${group}'` })),
+		{ key: 'ctrl+alt+g', command: 'fln-test.record', args: 'empty', when: '!focusNextOnStage.activeEditorGroup' },
 		// The README's variant that moves keyboard focus into Source Control instead.
 		{ key: 'ctrl+alt+d', command: 'runCommands', args: { commands: ['focusNextOnStage.stage', 'workbench.view.scm'] }, when: 'editorFocus && gitOpenRepositoryCount != 0' },
 	],
@@ -113,6 +122,15 @@ async function withSetting(key, value, fn) {
 	}
 }
 
+await bridge(`vscode.commands.registerCommand('fln-test.record', value => { globalThis.flnRecorded = value; }); return true`);
+/** The value of the activeEditorGroup context key, read through the ctrl+alt+g bindings. */
+async function activeEditorGroup() {
+	await bridge('globalThis.flnRecorded = undefined; return true');
+	await cdp.key('g', 1 | 2);
+	await waitFor(() => bridge('return globalThis.flnRecorded !== undefined'), { what: 'a ctrl+alt+g binding to run' });
+	return bridge('return globalThis.flnRecorded');
+}
+
 // Open the Source Control view.
 await cdp.key('g', 2 | 8);
 await sleep(1500);
@@ -173,6 +191,266 @@ await scenario('s stages an image file highlighted with the arrow keys', async (
 	await cdp.key('s');
 	await expectFocus({ row: 'b.txt, Modified', tab: 'b.txt (Working Tree)' });
 	if (JSON.stringify(await staged()) !== JSON.stringify(['p.png'])) throw new Error(`staged ${JSON.stringify(await staged())}`);
+});
+
+const openNext = () => command('focusNextOnStage.openNextChangedFile');
+const openPrevious = () => command('focusNextOnStage.openPreviousChangedFile');
+
+await scenario('Open Next Changed File goes from the last staged file to the first unstaged one, from the active editor', async () => {
+	// Staged Changes: a.txt, b.txt. Changes: docs/e.md, src/c.ts.
+	await arrange({ staged: ['a.txt', 'b.txt'], modified: ['docs/e.md', 'src/c.ts'] });
+	await clickRow('b.txt, Index Modified');
+	// Moving the highlight doesn't change which file is next, because the command goes by the editor.
+	await cdp.key('ArrowUp');
+	await openNext();
+	await expectFocus({ row: 'e.md, Modified, docs', tab: 'e.md (Working Tree)' });
+});
+
+await scenario('Open Previous Changed File goes from the first unstaged file to the last staged one', async () => {
+	await arrange({ staged: ['a.txt', 'b.txt'], modified: ['docs/e.md', 'src/c.ts'] });
+	await clickRow('e.md, Modified, docs');
+	await openPrevious();
+	await expectFocus({ row: 'b.txt, Index Modified', tab: 'b.txt (Index)' });
+	await openPrevious();
+	await expectFocus({ row: 'a.txt, Index Modified', tab: 'a.txt (Index)' });
+});
+
+await scenario('Open Next Changed File stops at the end of the list', async () => {
+	await arrange({ modified: ['a.txt', 'b.txt'] });
+	await clickRow('b.txt, Modified');
+	await expectFocus({ row: 'b.txt, Modified', tab: 'b.txt (Working Tree)' });
+	await openNext();
+	await expectStable(await state());
+});
+
+await scenario('Open Next Changed File follows a file opened from the Explorer', async () => {
+	await arrange({ modified: ['a.txt', 'b.txt'] });
+	await bridge(`await vscode.window.showTextDocument(vscode.Uri.file(${file('a.txt')})); return true`);
+	// As in the README binding for editors, which gives the next file keyboard focus.
+	await command('runCommands', { commands: ['focusNextOnStage.openNextChangedFile', 'workbench.action.focusActiveEditorGroup'] });
+	await expectFocus({ row: 'b.txt, Modified', tab: 'b.txt (Working Tree)', dom: 'editor' });
+});
+
+await scenario('Open Next Changed File goes on from a rendered Markdown diff', async () => {
+	await withSetting('workbench.editorAssociations', RENDERED_MD, async () => {
+		await arrange({ modified: ['docs/e.md', 'a.txt'] });
+		await clickRow('e.md, Modified, docs');
+		await openNext();
+		await expectFocus({ row: 'a.txt, Modified', tab: 'a.txt (Working Tree)' });
+	});
+});
+
+const toggle = () => command('focusNextOnStage.toggleFileAndChanges');
+/** The cursor and the top visible line of the active editor, and the tabs of the active group. */
+const editorView = () => bridge(`const e = vscode.window.activeTextEditor; return { line: e?.selection.active.line, character: e?.selection.active.character, top: e?.visibleRanges[0]?.start.line, tabs: vscode.window.tabGroups.activeTabGroup.tabs.map(t => t.label) }`);
+/** Waits until the active editor shows `tab` at the cursor and top line of `start`, then checks it stays there. */
+async function expectView(tab, start) {
+	const want = JSON.stringify({ line: start.line, character: start.character, top: start.top, tabs: [tab] });
+	let last;
+	await waitFor(async () => JSON.stringify(last = await editorView()) === want, { what: `${tab} at the same place`, timeout: 3000 })
+		.catch(() => { throw new Error(`expected ${want}, got ${JSON.stringify(last)}`); });
+	// The diff editor scrolls to the first change once it has worked out the diff.
+	await sleep(1000);
+	if (JSON.stringify(last = await editorView()) !== want) throw new Error(`moved after opening: ${JSON.stringify(last)}`);
+}
+/** Opens long.txt with the cursor at `line` and `top` revealed at the top, and returns where it is. */
+async function showLongScrolled(line = 99, top = 89) {
+	// Scrolling by lines leaves the view on a whole line. A reveal can leave it part-way through one.
+	await bridge(`const e = await vscode.window.showTextDocument(vscode.Uri.file(${file('long.txt')}), { selection: new vscode.Range(${line}, 3, ${line}, 3) });
+		const shown = e.visibleRanges[0].start.line;
+		await vscode.commands.executeCommand('editorScroll', { to: shown < ${top} ? 'down' : 'up', by: 'line', value: Math.abs(${top} - shown) }); return true`);
+	await sleep(500);
+	const start = await editorView();
+	if (start.line !== line || Math.abs(start.top - top) > 10) throw new Error(`long.txt didn't scroll: ${JSON.stringify(start)}`);
+	return start;
+}
+
+await scenario('Toggle Between File and Changes switches to the changes and back, keeping the cursor and scroll position', async () => {
+	await arrange({ modified: ['long.txt', 'a.txt'] });
+	const start = await showLongScrolled();
+	await toggle();
+	await expectView('long.txt (Working Tree)', start);
+	await toggle();
+	await expectView('long.txt', start);
+});
+
+await scenario('Toggle Between File and Changes keeps the same lines at the top when the cursor is scrolled out of view', async () => {
+	await arrange({ modified: ['long.txt'] });
+	const start = await showLongScrolled(9, 120);
+	await toggle();
+	await expectView('long.txt (Working Tree)', start);
+	await toggle();
+	await expectView('long.txt', start);
+});
+
+await scenario('Toggle Between File and Changes replaces a pinned tab instead of opening a second one', async () => {
+	await arrange({ modified: ['long.txt'] });
+	const start = await showLongScrolled();
+	await command('workbench.action.keepEditor');
+	await toggle();
+	await expectView('long.txt (Working Tree)', start);
+	await toggle();
+	await expectView('long.txt', start);
+	const pinned = await bridge('return !vscode.window.tabGroups.activeTabGroup.activeTab.isPreview');
+	if (!pinned) throw new Error('long.txt opened as a preview after starting pinned');
+});
+
+/** Page code that gives where the line with text `text` sits in the active editor, or null if it's out of view. */
+const linePixelCode = text => `(() => {
+	const group = document.querySelector('.editor-group-container.active');
+	// Editors from earlier tabs stay in the page, hidden. A side-by-side diff shows the modified side on the right.
+	const editor = [...(group?.querySelectorAll('.monaco-editor') ?? [])]
+		.filter(e => e.getBoundingClientRect().height > 0)
+		.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0];
+	const line = [...(editor?.querySelectorAll('.view-lines .view-line') ?? [])].find(l => l.textContent.replace(/\\u00a0/g, ' ') === ${JSON.stringify(text)});
+	return line ? Math.round(line.getBoundingClientRect().top - editor.getBoundingClientRect().top) : null;
+})()`;
+/**
+ * Where the line with text `text` sits in the active editor: pixels from the top of the editor to
+ * the top of the line. In a diff, it reads the modified side. Null when it's out of view.
+ */
+const linePixel = text => cdp.evaluate(linePixelCode(text));
+/**
+ * Runs `run` while recording where the line with text `line` sits every 10 ms, then checks it's at `pixel` and
+ * that it didn't move once the new editor was showing it.
+ */
+async function expectLineStill(line, pixel, run) {
+	await cdp.evaluate(`window.__samples = []; window.__sampler = setInterval(() => window.__samples.push(${linePixelCode(line)}), 10); true`);
+	await run();
+	// The hidden test window draws lazily, so wait for the new editor to draw the line.
+	await waitFor(async () => (await linePixel(line)) !== null, { what: `"${line}" to be drawn`, timeout: 5000 }).catch(() => undefined);
+	await sleep(800);
+	const samples = await cdp.evaluate(`clearInterval(window.__sampler); window.__samples`);
+	const final = await linePixel(line);
+	if (final === null || Math.abs(final - pixel) > 1) throw new Error(`line ${line} is at ${final}px, expected ${pixel}px`);
+	// Samples before the new editor appeared show the old one, at the same place or not yet laid out.
+	const moved = samples.filter(sample => sample !== null && Math.abs(sample - pixel) > 1);
+	if (moved.length) throw new Error(`line ${line} moved while switching: ${JSON.stringify(samples)}`);
+}
+/** Runs `fn` with smooth scrolling and caret animation on, as some people have them, so any scroll would show as movement. */
+const smoothly = fn => withSetting('editor.smoothScrolling', true, () => withSetting('editor.cursorSmoothCaretAnimation', 'on', fn));
+/** long.txt without lines 95 to 97 and with line 110 changed, so the diff has blank rows above line 120. */
+async function writeLongWithDeletions() {
+	const lines = FILES['long.txt'].split('\n').slice(0, -1).filter((_, i) => i < 94 || i > 96).map(l => l === 'line 110' ? 'line 110 changed' : l);
+	writeFileSync(join(vs.repoDir, 'long.txt'), lines.join('\n') + '\n');
+	await bridge('await git.repositories[0].status(); return true');
+	// VS Code reloads the document from disk if it's already open.
+	await waitFor(() => bridge(`return (await vscode.workspace.openTextDocument(vscode.Uri.file(${file('long.txt')}))).lineCount === ${lines.length + 1}`),
+		{ what: 'long.txt to reload', timeout: 5000 });
+}
+
+await scenario('Toggle Between File and Changes keeps the cursor at the same height with deleted lines above it, without scrolling', () =>
+	withSetting('diffEditor.useInlineViewWhenSpaceIsLimited', false, async () => {
+		await arrange({ modified: ['a.txt'] });
+		await writeLongWithDeletions();
+		// "line 120" is line 117 after the deletion.
+		await showLongScrolled(116, 89);
+		await waitFor(async () => (await linePixel('line 120')) !== null, { what: '"line 120" to be drawn', timeout: 5000 });
+		const pixel = await linePixel('line 120');
+		await smoothly(() => expectLineStill('line 120', pixel, toggle));
+		if ((await editorView()).tabs.join() !== 'long.txt (Working Tree)') throw new Error(`tabs ${(await editorView()).tabs}`);
+		await smoothly(() => expectLineStill('line 120', pixel, toggle));
+		if ((await editorView()).tabs.join() !== 'long.txt') throw new Error(`tabs ${(await editorView()).tabs}`);
+	}));
+
+await scenario('Toggle Between File and Changes keeps the line a quarter of the way down at the same height when the cursor is out of view', async () => {
+	await arrange({ modified: ['a.txt'] });
+	await writeLongWithDeletions();
+	await showLongScrolled(9, 120);
+	const line = await bridge(`const e = vscode.window.activeTextEditor; const r = e.visibleRanges;
+		return e.document.lineAt(r[0].start.line + Math.round((r[r.length - 1].end.line - r[0].start.line) * 0.25)).text`);
+	// The hidden test window draws the editor lazily, so wait for the line to be drawn.
+	await waitFor(async () => (await linePixel(line)) !== null, { what: `"${line}" to be drawn`, timeout: 5000 });
+	const pixel = await linePixel(line);
+	await smoothly(() => expectLineStill(line, pixel, toggle));
+	await smoothly(() => expectLineStill(line, pixel, toggle));
+	if ((await editorView()).line !== 9) throw new Error(`the cursor moved to line ${(await editorView()).line + 1}`);
+});
+
+/** Opens the long.txt diff from Source Control, with the cursor at `line` and line `top` at the top, on a whole line. */
+async function showLongDiffScrolled(line, top) {
+	await clickRow('long.txt, Modified');
+	await waitFor(async () => (await bridge('return vscode.window.tabGroups.activeTabGroup.activeTab?.label ?? null')) === 'long.txt (Working Tree)', { what: 'the long.txt diff' });
+	await command('workbench.action.focusActiveEditorGroup');
+	await bridge(`const e = vscode.window.activeTextEditor; e.selection = new vscode.Selection(${line}, 3, ${line}, 3);
+		const shown = e.visibleRanges[0].start.line;
+		await vscode.commands.executeCommand('editorScroll', { to: shown < ${top} ? 'down' : 'up', by: 'line', value: Math.abs(${top} - shown) }); return true`);
+	await sleep(500);
+}
+
+for (const inline of [false, true]) {
+	// The test window is narrow, so a side-by-side diff needs useInlineViewWhenSpaceIsLimited off.
+	await scenario(`Toggle Between File and Changes keeps the cursor at the same height when starting from ${inline ? 'an inline' : 'a side-by-side'} diff`, () =>
+		withSetting('diffEditor.renderSideBySide', !inline, () => withSetting('diffEditor.useInlineViewWhenSpaceIsLimited', false, async () => {
+			await arrange({ modified: ['a.txt'] });
+			await writeLongWithDeletions();
+			// "line 120" is line 117 after the deletion, with blank rows for lines 95 to 97 above it.
+			await showLongDiffScrolled(116, 89);
+			await waitFor(async () => (await linePixel('line 120')) !== null, { what: '"line 120" to be drawn', timeout: 5000 });
+			const pixel = await linePixel('line 120');
+			await smoothly(() => expectLineStill('line 120', pixel, toggle));
+			if ((await editorView()).tabs.join() !== 'long.txt') throw new Error(`tabs ${(await editorView()).tabs}`);
+			await smoothly(() => expectLineStill('line 120', pixel, toggle));
+			if ((await editorView()).tabs.join() !== 'long.txt (Working Tree)') throw new Error(`tabs ${(await editorView()).tabs}`);
+		})));
+}
+
+/** The labels of the tabs in each editor group, and the column of the active group. */
+const groupTabs = () => bridge('return { groups: vscode.window.tabGroups.all.map(g => g.tabs.map(t => t.label)), active: vscode.window.tabGroups.activeTabGroup.viewColumn }');
+
+await scenario('Toggle Between File and Changes switches in the same tab group every time', async () => {
+	await arrange({ modified: ['long.txt'] });
+	await showLongScrolled();
+	for (const label of ['long.txt (Working Tree)', 'long.txt', 'long.txt (Working Tree)', 'long.txt']) {
+		await toggle();
+		const tabs = await groupTabs();
+		if (JSON.stringify(tabs.groups) !== JSON.stringify([[label]])) throw new Error(`expected one group with ${label}, got ${JSON.stringify(tabs)}`);
+	}
+});
+
+await scenario('Toggle Between File and Changes stays in the right-hand group of a split', async () => {
+	await arrange({ modified: ['long.txt'] });
+	await showLongScrolled();
+	await command('workbench.action.splitEditorRight');
+	await waitFor(async () => (await groupTabs()).active === 2, { what: 'the right-hand group to be active' });
+	for (const label of ['long.txt (Working Tree)', 'long.txt', 'long.txt (Working Tree)']) {
+		await toggle();
+		const tabs = await groupTabs();
+		if (JSON.stringify(tabs) !== JSON.stringify({ groups: [['long.txt'], [label]], active: 2 })) throw new Error(`expected ${label} in the right-hand group, got ${JSON.stringify(tabs)}`);
+	}
+	await command('workbench.action.joinAllGroups');
+});
+
+await scenario('Toggle Between File and Changes shows staged changes when the file has no unstaged ones', async () => {
+	await arrange({ staged: ['long.txt'] });
+	const start = await showLongScrolled();
+	await toggle();
+	await expectView('long.txt (Index)', start);
+	await toggle();
+	await expectView('long.txt', start);
+});
+
+await scenario('the activeEditorGroup context key names the group whose version the active editor shows', async () => {
+	await arrange({ staged: ['a.txt'], modified: ['b.txt'], untracked: ['new.txt', 'added.txt'] });
+	execFileSync('git', ['add', 'added.txt'], { cwd: vs.repoDir });
+	await bridge('await git.repositories[0].status(); return true');
+	const expectGroup = async (what, group) => {
+		let last;
+		await waitFor(async () => (last = await activeEditorGroup()) === group, { what: `${what} to give ${group}`, timeout: 3000 })
+			.catch(() => { throw new Error(`${what}: expected ${group}, got ${last}`); });
+	};
+	await clickRow('a.txt, Index Modified');
+	await expectGroup('the staged diff of a.txt', 'index');
+	await clickRow('added.txt, Index Added');
+	await expectGroup('the staged version of the added file', 'index');
+	await clickRow('b.txt, Modified');
+	await expectGroup('the working tree diff of b.txt', 'workingTree');
+	await clickRow('new.txt, Untracked');
+	await expectGroup('the untracked file', 'workingTree');
+	await bridge(`await vscode.window.showTextDocument(vscode.Uri.file(${file('b.txt')})); return true`);
+	await expectGroup('b.txt opened from the Explorer', 'workingTree');
+	await bridge(`await vscode.window.showTextDocument(vscode.Uri.file(${file('src/c.ts')})); return true`);
+	await expectGroup('an unchanged file', 'empty');
 });
 
 await scenario('an editor key stages the file in the editor and focuses the next one', async () => {
