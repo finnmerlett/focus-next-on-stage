@@ -66,6 +66,8 @@ To use them from the editor, wrap them in `runCommands` as in the editor staging
 
 `Toggle Between File and Changes` switches the active editor between the file and its diff, in the same tab. The view and the cursor stay where they are, so the changes look as if they were switched on and off.
 
+With word wrap on, keeping the cursor in place means briefly moving it before switching, to count the wrapped rows above it. If that causes problems in your setup, turn off `focusNextOnStage.countWrappedRows`.
+
 ### Context key for keybindings
 
 `focusNextOnStage.activeEditorGroup` says which version of a file the active editor shows: `index` (Staged Changes), `workingTree` (Changes), `merge`, `untracked`, or empty. For example, to make a key open the next file when a staged file is showing:
@@ -81,6 +83,7 @@ To use them from the editor, wrap them in `runCommands` as in the editor staging
 | `focusNextOnStage.whenAllStaged` | `commitInput` | Where focus goes after staging the last unstaged file: `commitInput` (the commit message box), `lowestStaged` (the last staged file) or `none`. |
 | `focusNextOnStage.whenAllUnstaged` | `topUnstaged` | Where focus goes after unstaging the last staged file: `topUnstaged` (the first unstaged file) or `none`. |
 | `focusNextOnStage.stayInFolder` | `false` | In tree view, keep focus inside the folder of the moved file while it still has files. |
+| `focusNextOnStage.countWrappedRows` | `true` | With word wrap on, let `Toggle Between File and Changes` briefly move the cursor to count wrapped rows. When off, the cursor can land a few rows higher if long lines above it wrap. |
 
 ## How it works
 

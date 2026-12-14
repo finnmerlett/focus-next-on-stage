@@ -2,7 +2,7 @@
   "name": "focus-next-on-stage",
   "displayName": "Focus Next on Stage",
   "description": "Keeps a file focused and open in the Source Control view after you stage or unstage one.",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "finnbuilds",
   "icon": "images/icon.png",
   "license": "MIT",
@@ -114,6 +114,11 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "In tree view, keep focus inside the folder of the file you staged or unstaged while it has files left. Staging the last file in a folder then focuses the folder's new last file instead of the first file of the next folder. When the folder is empty, focus moves to the closest enclosing folder that has files left."
+        },
+        "focusNextOnStage.countWrappedRows": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "With word wrap on, `Toggle Between File and Changes` briefly moves the cursor before switching, to count the wrapped rows above it, then puts it back. That keeps the cursor at the same height on screen. Turn this off if the cursor movement causes problems with another extension. The cursor can then land a few rows higher when long lines above it wrap."
         }
       }
     }

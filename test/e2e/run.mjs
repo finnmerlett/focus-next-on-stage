@@ -421,6 +421,157 @@ await scenario('Toggle Between File and Changes stays in the right-hand group of
 	await command('workbench.action.joinAllGroups');
 });
 
+// The test window is narrow, so VS Code shows the diff inline even though renderSideBySide is on,
+// and the extension can't count the blank rows exactly. Switching back must still land where it was.
+for (const [what, line, top] of [['the cursor in view', 116, 89], ['the cursor out of view', 9, 120]]) {
+	await scenario(`Toggle Between File and Changes doesn't drift over several round trips with ${what}`, async () => {
+		await arrange({ modified: ['a.txt'] });
+		await writeLongWithDeletions();
+		await showLongScrolled(line, top);
+		const start = await editorView();
+		await waitFor(async () => (await linePixel('line 130')) !== null, { what: '"line 130" to be drawn', timeout: 5000 });
+		const pixel = await linePixel('line 130');
+		for (let trip = 1; trip <= 3; trip++) {
+			await toggle();
+			await sleep(300);
+			await toggle();
+			await sleep(300);
+			const now = await editorView();
+			await waitFor(async () => (await linePixel('line 130')) !== null, { what: '"line 130" to be drawn', timeout: 5000 }).catch(() => undefined);
+			const at = await linePixel('line 130');
+			if (now.top !== start.top || now.line !== start.line || at !== pixel) {
+				throw new Error(`after round trip ${trip}: top ${now.top}, cursor ${now.line}, "line 130" at ${at}px; started at top ${start.top}, cursor ${start.line}, ${pixel}px`);
+			}
+		}
+	});
+}
+
+await scenario('Toggle Between File and Changes follows a scroll made between switches', async () => {
+	await arrange({ modified: ['long.txt'] });
+	const start = await showLongScrolled();
+	await toggle();
+	await sleep(800);
+	await bridge(`await vscode.commands.executeCommand('editorScroll', { to: 'down', by: 'line', value: 6 }); return true`);
+	await sleep(500);
+	const scrolled = await editorView();
+	if (scrolled.top === start.top) throw new Error(`the diff didn't scroll: ${JSON.stringify(scrolled)}`);
+	await toggle();
+	await expectView('long.txt', scrolled);
+});
+
+/** long.txt with three long lines added after line 60, which wrap into several rows each. */
+async function writeLongWithLongAdditions() {
+	const lines = FILES['long.txt'].split('\n').slice(0, -1);
+	lines.splice(60, 0, ...[1, 2, 3].map(n => `added ${n} ` + 'word '.repeat(60)));
+	writeFileSync(join(vs.repoDir, 'long.txt'), lines.join('\n') + '\n');
+	await bridge('await git.repositories[0].status(); return true');
+	await waitFor(() => bridge(`return (await vscode.workspace.openTextDocument(vscode.Uri.file(${file('long.txt')}))).lineCount === ${lines.length + 1}`),
+		{ what: 'long.txt to reload', timeout: 5000 });
+}
+
+for (const fromDiff of [false, true]) {
+	await scenario(`Toggle Between File and Changes keeps the cursor at the same height with wrapped lines above it, starting from the ${fromDiff ? 'diff' : 'file'}`, () =>
+		withSetting('editor.wordWrap', 'on', () => withSetting('diffEditor.useInlineViewWhenSpaceIsLimited', false, async () => {
+			await arrange({ modified: ['a.txt'] });
+			await writeLongWithLongAdditions();
+			// The 3 added lines sit between the top line and the cursor. Line 71 of the file is "line 68",
+			// and line 78 is "line 75". The diff pane is narrower and wraps more, so its cursor is higher up.
+			const [line, text] = fromDiff ? [70, 'line 68'] : [77, 'line 75'];
+			if (fromDiff) {
+				await showLongDiffScrolled(line, 55);
+			} else {
+				await showLongScrolled(line, 55);
+			}
+			const start = await editorView();
+			await waitFor(async () => (await linePixel(text)) !== null, { what: `"${text}" to be drawn`, timeout: 5000 });
+			const pixel = await linePixel(text);
+			await smoothly(() => expectLineStill(text, pixel, toggle));
+			const after = await editorView();
+			if (after.line !== start.line || after.character !== start.character) throw new Error(`the cursor moved from ${start.line}:${start.character} to ${after.line}:${after.character}`);
+			await smoothly(() => expectLineStill(text, pixel, toggle));
+		})));
+}
+
+/** Page code that gives how far the cursor sits below the top of the active editor, or null. */
+const cursorPixelCode = `(() => {
+	const group = document.querySelector('.editor-group-container.active');
+	const editor = [...(group?.querySelectorAll('.monaco-editor') ?? [])]
+		.filter(e => e.getBoundingClientRect().height > 0)
+		.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0];
+	const cursor = editor?.querySelector('.cursors-layer .cursor');
+	const top = cursor?.getBoundingClientRect().top;
+	return cursor && top ? Math.round(top - editor.getBoundingClientRect().top) : null;
+})()`;
+
+for (const fromDiff of [false, true]) {
+	await scenario(`Toggle Between File and Changes keeps the cursor row in place part-way through a wrapped line, starting from the ${fromDiff ? 'diff' : 'file'}`, () =>
+		withSetting('editor.wordWrap', 'on', () => withSetting('diffEditor.useInlineViewWhenSpaceIsLimited', false, async () => {
+			await arrange({ modified: ['a.txt'] });
+			await writeLongWithLongAdditions();
+			// Line 62 is "added 2 word word ...", which wraps. Character 250 is several rows into it.
+			if (fromDiff) {
+				await showLongDiffScrolled(61, 55);
+			} else {
+				await showLongScrolled(61, 55);
+			}
+			// The cursor is only drawn in the focused editor, so focus the modified side of a diff.
+			await bridge(`for (const side of ['Primary', 'Secondary']) {
+					if (vscode.window.activeTextEditor?.document.uri.scheme !== 'file') await vscode.commands.executeCommand('workbench.action.compareEditor.focus' + side + 'Side');
+				} return true`);
+			await waitFor(async () => (await cdp.evaluate(cursorPixelCode)) !== null, { what: 'the cursor to be drawn', timeout: 5000 });
+			const before = await cdp.evaluate(cursorPixelCode);
+			await bridge('vscode.window.activeTextEditor.selection = new vscode.Selection(61, 250, 61, 250); return true');
+			// The hidden test window redraws lazily, so wait for the cursor to be drawn on its new row.
+			await waitFor(async () => (await cdp.evaluate(cursorPixelCode)) !== before, { what: 'the cursor to be redrawn', timeout: 5000 });
+			const start = await editorView();
+			const pixel = await cdp.evaluate(cursorPixelCode);
+			for (let i = 0; i < 2; i++) {
+				await smoothly(toggle);
+				await waitFor(async () => (await cdp.evaluate(cursorPixelCode)) !== null, { what: 'the cursor to be drawn', timeout: 5000 }).catch(() => undefined);
+				await sleep(500);
+				const now = await cdp.evaluate(cursorPixelCode);
+				const view = await editorView();
+				if (now !== pixel || view.line !== start.line || view.character !== start.character) {
+					throw new Error(`after switch ${i + 1}: cursor ${view.line}:${view.character} at ${now}px, started at ${start.line}:${start.character}, ${pixel}px`);
+				}
+			}
+		})));
+}
+
+await scenario('with countWrappedRows off, Toggle Between File and Changes doesn\'t move the cursor to count rows', () =>
+	withSetting('editor.wordWrap', 'on', () => withSetting('focusNextOnStage.countWrappedRows', false, async () => {
+		await arrange({ modified: ['a.txt'] });
+		await writeLongWithLongAdditions();
+		await showLongScrolled(77, 55);
+		const start = await editorView();
+		const logBefore = extensionLog().length;
+		await toggle();
+		const log = extensionLog().slice(logBefore);
+		if (/Counted|Counting/.test(log)) throw new Error(`the rows were counted: ${log}`);
+		const after = await editorView();
+		if (after.tabs.join() !== 'long.txt (Working Tree)' || after.line !== start.line || after.character !== start.character) {
+			throw new Error(`expected the diff with the cursor at ${start.line}:${start.character}, got ${JSON.stringify(after)}`);
+		}
+	})));
+
+await scenario('Toggle Between File and Changes goes back to the staged diff it came from', async () => {
+	// long.txt has staged changes and unstaged ones, so a switch from the file normally shows the unstaged diff.
+	await arrange({ partial: ['long.txt'] });
+	await clickRow('long.txt, Index Modified');
+	await waitFor(async () => (await bridge('return vscode.window.tabGroups.activeTabGroup.activeTab?.label ?? null')) === 'long.txt (Index)', { what: 'the staged diff' });
+	await command('workbench.action.focusActiveEditorGroup');
+	for (const label of ['long.txt', 'long.txt (Index)', 'long.txt', 'long.txt (Index)']) {
+		await toggle();
+		const tabs = (await editorView()).tabs.join();
+		if (tabs !== label) throw new Error(`expected ${label}, got ${tabs}`);
+	}
+	// A file opened some other way shows the unstaged diff.
+	await bridge(`await vscode.window.showTextDocument(vscode.Uri.file(${file('long.txt')})); return true`);
+	await toggle();
+	const active = await bridge('return vscode.window.tabGroups.activeTabGroup.activeTab?.label ?? null');
+	if (active !== 'long.txt (Working Tree)') throw new Error(`expected the unstaged diff, got ${active}`);
+});
+
 await scenario('Toggle Between File and Changes shows staged changes when the file has no unstaged ones', async () => {
 	await arrange({ staged: ['long.txt'] });
 	const start = await showLongScrolled();
